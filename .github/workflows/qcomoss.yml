@@ -1,0 +1,166 @@
+name: Clone QCOM open-source trees only
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_file:
+        description: 'Path (in this repo) to the full repo manifest XML'
+        default: 'manifests/qcom-opensource.xml'
+        required: true
+      path_regex:
+        description: 'Regex a project path must match to be kept'
+        default: '(^|/)(qcom-)?opensource/'
+        required: true
+      target_branch:
+        description: 'Branch to write the filtered snapshot'
+        default: 'snapshot/qcom-opensource'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  clone-opensource:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MANIFEST_FILE: ${{ inputs.manifest_file }}
+      PATH_REGEX: ${{ inputs.path_regex }}
+      TARGET: ${{ inputs.target_branch }}
+
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # --global so the identity survives moving .git away (repo init needs it)
+      - name: Configure git identity
+        run: |
+          git config --global user.name  "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Create target branch
+        run: git checkout -B "$TARGET"
+
+      - name: Install repo tool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+            > "$HOME/.local/bin/repo"
+          chmod +x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/repo" --version
+
+      - name: Stash manifest and clear workspace (keep our .git)
+        run: |
+          set -euo pipefail
+          test -f "$MANIFEST_FILE" || { echo "::error::$MANIFEST_FILE not found"; exit 1; }
+          cp "$MANIFEST_FILE" /tmp/manifest-full.xml
+          mv .git /tmp/our-git
+          find . -maxdepth 1 -mindepth 1 -exec rm -rf {} +
+
+      - name: Filter manifest to open-source projects
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          import xml.etree.ElementTree as ET
+
+          rx = re.compile(os.environ["PATH_REGEX"])
+          tree = ET.parse("/tmp/manifest-full.xml")
+          root = tree.getroot()
+
+          for el in list(root):
+              if el.tag == "refs":            # not a repo element; drop it
+                  root.remove(el)
+              elif el.tag == "project":
+                  path = el.get("path") or el.get("name")
+                  if not rx.search(path):
+                      root.remove(el)
+
+          kept = [p.get("path") or p.get("name") for p in root.findall("project")]
+          if not kept:
+              print("::error::No projects matched path_regex")
+              sys.exit(1)
+
+          ET.indent(root)
+          tree.write("/tmp/manifest-filtered.xml", encoding="UTF-8", xml_declaration=True)
+          print(f"Keeping {len(kept)} projects:")
+          print("\n".join(sorted(kept)))
+          PY
+
+      - name: Init repo from filtered manifest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/manifest-repo
+          cp /tmp/manifest-filtered.xml /tmp/manifest-repo/default.xml
+          git -C /tmp/manifest-repo init -q -b default
+          git -C /tmp/manifest-repo add default.xml
+          git -C /tmp/manifest-repo commit -q -m "filtered manifest"
+
+          repo init \
+            --no-repo-verify \
+            -u file:///tmp/manifest-repo \
+            -b default \
+            -m default.xml
+
+      # No --depth: manifest pins SHAs, and shallow fetches of a SHA that
+      # isn't the branch tip are unreliable on many servers.
+      - name: Sync
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if repo sync -j8 -c --force-sync --no-clone-bundle --no-tags; then
+              exit 0
+            fi
+            echo "repo sync failed (attempt $attempt), retrying..."
+            sleep 15
+          done
+          echo "::error::repo sync failed after 3 attempts"
+          exit 1
+
+      - name: Remove repo metadata and per-project .git
+        run: |
+          set -euo pipefail
+          rm -rf .repo
+          find . -name .git -prune -exec rm -rf {} +
+          cp /tmp/manifest-filtered.xml ./snapshot-manifest.xml   # provenance
+          mv /tmp/our-git .git
+
+      - name: Size report
+        run: |
+          set -euo pipefail
+          echo "=== working tree size ==="
+          du -sh --exclude=.git .
+          echo
+          echo "=== largest files ==="
+          { find . -type f -not -path './.git/*' -printf '%s\t%p\n' \
+              | sort -rn | head -15 \
+              | awk '{printf "%10.1f MB  %s\n", $1/1048576, $2}'; } || true
+
+      - name: Abort if any file >95 MB (GitHub limit)
+        run: |
+          set -euo pipefail
+          find . -type f -size +95M -not -path './.git/*' -print > /tmp/big.txt || true
+          if [ -s /tmp/big.txt ]; then
+            echo "::error::Files exceed 100 MB, push will fail:"
+            cat /tmp/big.txt
+            exit 1
+          fi
+
+      - name: Commit
+        run: |
+          set -euo pipefail
+          git reset -q
+          git add -A -f        # -f: don't let nested .gitignore files drop content
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -q -m "Snapshot QCOM open-source trees (manifest: ${MANIFEST_FILE})"
+
+      - name: Push
+        run: git push --force -u origin "$TARGET"
